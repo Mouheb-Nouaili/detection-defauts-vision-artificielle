@@ -1,0 +1,347 @@
+"""
+============================================================
+ Détection d'objets et d'anomalies en temps réel — PC
+============================================================
+
+Pipeline en deux étages :
+
+    Caméra → YOLO11n → Crop → Autoencodeur → NORMAL / ANOMALIE
+
+Le flux caméra est analysé en continu par YOLO qui trace les
+boîtes englobantes numérotées. L'utilisateur sélectionne un
+objet par son numéro ; la zone correspondante est extraite et
+soumise à l'autoencodeur de sa classe, qui mesure l'erreur de
+reconstruction et la compare au seuil calibré.
+
+Commandes clavier :
+    S  →  analyser un objet
+    Q  →  quitter
+============================================================
+"""
+
+import os
+import json
+
+# Force le backend X11 — corrige un conflit Wayland/Qt sous Ubuntu.
+# Doit être défini AVANT l'import d'OpenCV.
+os.environ["QT_QPA_PLATFORM"] = "xcb"
+os.environ["DISPLAY"] = os.environ.get("DISPLAY", ":0")
+
+import cv2
+import torch
+import torch.nn as nn
+from torchvision import transforms
+from ultralytics import YOLO
+from PIL import Image
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+BASE_DIR    = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+YOLO_MODEL  = os.path.join(BASE_DIR, "models", "best_ncnn_model_4classes")
+MODELS_DIR  = os.path.join(BASE_DIR, "models", "models_anomaly")
+SEUILS_PATH = os.path.join(MODELS_DIR, "seuils.json")
+
+# Correspondance : nom de classe YOLO → préfixe du fichier .pth
+NOM_DOSSIER = {
+    "football": "football",
+    "pepper":   "felfel",
+    "keyboard": "clavier",
+    "bottle":   "bottle",
+}
+
+# Couleurs des boîtes englobantes, au format BGR (OpenCV)
+COULEURS = {
+    "football": (51, 87, 255),
+    "pepper":   (255, 193, 51),
+    "keyboard": (51, 255, 117),
+    "bottle":   (255, 51, 193),
+}
+
+SEUIL_DEFAUT = 0.02
+CONF_YOLO    = 0.25
+FRAME_SKIP   = 5        # YOLO analyse 1 frame sur N
+LARGEUR      = 640
+HAUTEUR      = 480
+IMGSZ        = 640
+
+
+# ============================================================
+# ARCHITECTURE DE L'AUTOENCODEUR
+# ============================================================
+
+class Autoencoder(nn.Module):
+    """
+    ⚠️ Doit rester STRICTEMENT IDENTIQUE à l'architecture
+    définie dans training/train_autoencoder.py, sinon le
+    chargement des poids échouera.
+    """
+
+    def __init__(self):
+        super().__init__()
+
+        self.encoder = nn.Sequential(
+            nn.Conv2d(3, 32, 3, padding=1),    nn.BatchNorm2d(32),  nn.ReLU(),
+            nn.Conv2d(32, 32, 3, padding=1),   nn.BatchNorm2d(32),  nn.ReLU(),
+            nn.MaxPool2d(2),
+            nn.Conv2d(32, 64, 3, padding=1),   nn.BatchNorm2d(64),  nn.ReLU(),
+            nn.Conv2d(64, 64, 3, padding=1),   nn.BatchNorm2d(64),  nn.ReLU(),
+            nn.MaxPool2d(2),
+            nn.Conv2d(64, 128, 3, padding=1),  nn.BatchNorm2d(128), nn.ReLU(),
+            nn.Conv2d(128, 128, 3, padding=1), nn.BatchNorm2d(128), nn.ReLU(),
+            nn.MaxPool2d(2),
+            nn.Conv2d(128, 256, 3, padding=1), nn.BatchNorm2d(256), nn.ReLU(),
+            nn.MaxPool2d(2),
+        )
+
+        self.decoder = nn.Sequential(
+            nn.ConvTranspose2d(256, 128, 2, stride=2),
+            nn.BatchNorm2d(128), nn.ReLU(),
+            nn.Conv2d(128, 128, 3, padding=1), nn.BatchNorm2d(128), nn.ReLU(),
+            nn.ConvTranspose2d(128, 64, 2, stride=2),
+            nn.BatchNorm2d(64), nn.ReLU(),
+            nn.Conv2d(64, 64, 3, padding=1), nn.BatchNorm2d(64), nn.ReLU(),
+            nn.ConvTranspose2d(64, 32, 2, stride=2),
+            nn.BatchNorm2d(32), nn.ReLU(),
+            nn.Conv2d(32, 32, 3, padding=1), nn.BatchNorm2d(32), nn.ReLU(),
+            nn.ConvTranspose2d(32, 3, 2, stride=2),
+            nn.Sigmoid(),
+        )
+
+    def forward(self, x):
+        return self.decoder(self.encoder(x))
+
+
+# ============================================================
+# CHARGEMENT DES RESSOURCES
+# ============================================================
+
+def charger_seuils():
+    """Charge les seuils calibrés, ou applique une valeur par défaut."""
+    if os.path.exists(SEUILS_PATH):
+        with open(SEUILS_PATH) as f:
+            seuils = json.load(f)
+        print(f"✅ Seuils chargés : {seuils}")
+        return seuils
+
+    print("⚠️  seuils.json introuvable — valeurs par défaut appliquées")
+    return {nom: SEUIL_DEFAUT for nom in NOM_DOSSIER}
+
+
+def charger_autoencodeurs(device):
+    """Charge un autoencodeur par classe disponible."""
+    autoencodeurs = {}
+
+    for nom, dossier in NOM_DOSSIER.items():
+        path = os.path.join(MODELS_DIR, f"{dossier}_autoencoder.pth")
+        try:
+            modele = Autoencoder().to(device)
+            modele.load_state_dict(torch.load(path, map_location=device))
+            modele.eval()
+            autoencodeurs[nom] = modele
+            print(f"✅ Autoencodeur chargé : {nom}")
+        except Exception as e:
+            print(f"❌ Échec du chargement ({nom}) : {e}")
+
+    return autoencodeurs
+
+
+def ouvrir_camera():
+    """
+    Recherche automatiquement une caméra fonctionnelle
+    parmi /dev/video0 à /dev/video4.
+    """
+    for index in range(5):
+        for backend in (cv2.CAP_V4L2, cv2.CAP_ANY):
+            cap = cv2.VideoCapture(index, backend)
+            if cap.isOpened():
+                ok, frame = cap.read()
+                if ok and frame is not None:
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, LARGEUR)
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, HAUTEUR)
+                    cap.set(cv2.CAP_PROP_FPS, 30)
+                    print(f"✅ Caméra trouvée : index {index}")
+                    return cap
+            cap.release()
+
+    return None
+
+
+# ============================================================
+# ANALYSE D'ANOMALIE
+# ============================================================
+
+def analyser_anomalie(objet, frame, autoencodeurs, seuils, transform, device):
+    """
+    Extrait la zone de l'objet, la soumet à l'autoencodeur
+    de sa classe et compare l'erreur MSE au seuil calibré.
+    """
+    nom = objet["name"]
+
+    if nom not in autoencodeurs:
+        print(f"❌ Aucun autoencodeur disponible pour : {nom}")
+        return None
+
+    x1, y1, x2, y2 = objet["box"]
+    image_pil  = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    image_crop = image_pil.crop((x1, y1, x2, y2))
+
+    tenseur = transform(image_crop).unsqueeze(0).to(device)
+    seuil   = seuils.get(nom, SEUIL_DEFAUT)
+
+    with torch.no_grad():
+        reconstruction = autoencodeurs[nom](tenseur)
+        erreur = nn.MSELoss()(reconstruction, tenseur).item()
+
+    resultat = "ANOMALIE" if erreur > seuil else "NORMAL"
+
+    print(f"\n{'=' * 44}")
+    print(f"  Objet    : #{objet['num']} {nom}")
+    print(f"  Erreur   : {erreur:.6f}")
+    print(f"  Seuil    : {seuil:.6f}")
+    print(f"  Résultat : {resultat}")
+    print(f"{'=' * 44}")
+    print("⚠️  Anomalie détectée !" if resultat == "ANOMALIE" else "✅  Objet normal.")
+
+    return resultat
+
+
+# ============================================================
+# AFFICHAGE
+# ============================================================
+
+def dessiner(frame, objets, resultats):
+    """Trace les boîtes englobantes, les numéros et les verdicts."""
+
+    for obj in objets:
+        x1, y1, x2, y2 = obj["box"]
+        couleur = COULEURS.get(obj["name"], (200, 200, 200))
+
+        cv2.rectangle(frame, (x1, y1), (x2, y2), couleur, 3)
+
+        # Badge numéroté
+        cv2.rectangle(frame, (x1, y1 - 30), (x1 + 45, y1), couleur, -1)
+        cv2.putText(frame, f"#{obj['num']}", (x1 + 4, y1 - 8),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+
+        # Verdict d'anomalie, si déjà analysé
+        if obj["num"] in resultats:
+            verdict = resultats[obj["num"]]
+            teinte  = (0, 0, 255) if verdict == "ANOMALIE" else (0, 255, 0)
+            cv2.putText(frame, verdict, (x1, y2 + 25),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, teinte, 2)
+
+    # Rappel des commandes
+    cv2.putText(frame, "S=Analyser  Q=Quitter", (10, 25),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+
+    # Inventaire des objets détectés
+    for i, obj in enumerate(objets):
+        texte = f"#{obj['num']} {obj['name']} {obj['conf'] * 100:.0f}%"
+        cv2.putText(frame, texte, (10, HAUTEUR - 20 - i * 25),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                    COULEURS.get(obj["name"], (200, 200, 200)), 2)
+
+
+# ============================================================
+# BOUCLE PRINCIPALE
+# ============================================================
+
+def main():
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device : {device}")
+
+    seuils        = charger_seuils()
+    modele_yolo   = YOLO(YOLO_MODEL, task="detect")
+    print("✅ YOLO11 chargé")
+    autoencodeurs = charger_autoencodeurs(device)
+
+    transform = transforms.Compose([
+        transforms.Resize((128, 128)),
+        transforms.ToTensor(),
+    ])
+
+    cap = ouvrir_camera()
+    if cap is None:
+        print("❌ Aucune caméra détectée. Vérifiez avec : ls /dev/video*")
+        return
+
+    print("\n📷 Caméra démarrée")
+    print("   S = analyser un objet")
+    print("   Q = quitter\n")
+
+    objets    = []
+    resultats = {}
+    compteur  = 0
+    echecs    = 0
+
+    while True:
+        ok, frame = cap.read()
+
+        if not ok or frame is None:
+            echecs += 1
+            if echecs > 30:
+                print("❌ Caméra déconnectée")
+                break
+            continue
+        echecs = 0
+
+        # Détection périodique pour préserver la fluidité
+        if compteur % FRAME_SKIP == 0:
+            resultats_yolo = modele_yolo.predict(
+                frame, conf=CONF_YOLO, imgsz=IMGSZ, verbose=False
+            )
+            objets = []
+            for r in resultats_yolo:
+                for box in r.boxes:
+                    objets.append({
+                        "num":  len(objets) + 1,
+                        "name": modele_yolo.names[int(box.cls[0])],
+                        "box":  tuple(map(int, box.xyxy[0])),
+                        "conf": float(box.conf[0]),
+                    })
+
+        dessiner(frame, objets, resultats)
+        cv2.imshow("Détection d'objets et d'anomalies", frame)
+        compteur += 1
+
+        touche = cv2.waitKey(1) & 0xFF
+
+        if touche == ord("s"):
+            if not objets:
+                print("❌ Aucun objet détecté")
+                continue
+
+            print("\n📦 Objets détectés :")
+            for obj in objets:
+                print(f"   {obj['num']} : {obj['name']} ({obj['conf'] * 100:.1f}%)")
+
+            try:
+                numero = int(input("Numéro à analyser : "))
+            except ValueError:
+                print("❌ Veuillez saisir un nombre")
+                continue
+
+            choix = next((o for o in objets if o["num"] == numero), None)
+            if choix is None:
+                print(f"❌ Numéro invalide (1 à {len(objets)})")
+                continue
+
+            verdict = analyser_anomalie(
+                choix, frame, autoencodeurs, seuils, transform, device
+            )
+            if verdict:
+                resultats[numero] = verdict
+
+        elif touche == ord("q"):
+            print("👋 Fermeture")
+            break
+
+    cap.release()
+    cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()

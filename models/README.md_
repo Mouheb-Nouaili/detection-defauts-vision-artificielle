@@ -1,0 +1,90 @@
+# 📦 Modèles entraînés
+
+Les fichiers de poids ne sont **pas versionnés dans ce dépôt** en raison de leur taille (limite GitHub : 100 Mo par fichier).
+
+---
+
+## 📥 Téléchargement
+
+Téléchargez l'archive complète depuis le lien suivant :
+
+**[⬇️ Télécharger les modèles (Google Drive)](REMPLACER_PAR_VOTRE_LIEN)**
+
+Puis décompressez-la dans ce dossier `models/`.
+
+---
+
+## 📂 Arborescence attendue
+
+Après extraction, le dossier doit ressembler à ceci :
+
+```
+models/
+│
+├── best_yolo11_4classes.pt              # Modèle YOLO11n — format PyTorch
+│
+├── best_ncnn_model_4classes/            # Modèle YOLO11n — format NCNN (embarqué)
+│   ├── best.ncnn.bin
+│   └── best.ncnn.param
+│
+└── models_anomaly/                      # Autoencodeurs — un par classe
+    ├── football_autoencoder.pth
+    ├── pepper_autoencoder.pth
+    ├── keyboard_autoencoder.pth
+    ├── bottle_autoencoder.pth
+    └── seuils.json                      # Seuils d'anomalie calibrés
+```
+
+---
+
+## 📋 Description des fichiers
+
+### Détection d'objets
+
+| Fichier | Format | Taille | Usage |
+|:---|:---|:---:|:---|
+| `best_yolo11_4classes.pt` | PyTorch | ~5 Mo | Développement, réentraînement, export |
+| `best_ncnn_model_4classes/` | NCNN | ~11 Mo | Déploiement Raspberry Pi (×4 plus rapide) |
+
+### Détection d'anomalies
+
+| Fichier | Classe | Images d'entraînement |
+|:---|:---|:---:|
+| `football_autoencoder.pth` | Ballons de football | 272 |
+| `pepper_autoencoder.pth` | Feuilles de poivron | 178 |
+| `keyboard_autoencoder.pth` | Claviers | — |
+| `bottle_autoencoder.pth` | Bouteilles plastiques | 210 |
+
+### Fichier de configuration
+
+`seuils.json` contient les seuils d'erreur de reconstruction calibrés automatiquement (percentile 95) :
+
+```json
+{
+    "football": 0.017434,
+    "pepper":   0.005336,
+    "keyboard": 0.029445,
+    "bottle":   0.012000
+}
+```
+
+> ⚠️ Ces seuils sont **spécifiques aux conditions de capture** du dataset d'origine (éclairage, arrière-plan, distance). Un réétalonnage peut être nécessaire dans un autre environnement.
+
+---
+
+## 🔄 Régénérer les modèles
+
+Si vous préférez entraîner vos propres modèles plutôt que de télécharger les nôtres :
+
+```bash
+# Détection d'objets
+python3 ../training/train_yolo11.py
+
+# Détection d'anomalies
+python3 ../training/train_autoencoder.py
+
+# Export pour l'embarqué
+python3 ../training/export_models.py --format ncnn --imgsz 320
+```
+
+Consultez le [README principal](../README.md#-entraînement) pour les hyperparamètres détaillés.

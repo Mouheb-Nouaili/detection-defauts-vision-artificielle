@@ -1,0 +1,28 @@
+# ============================================================
+# Dépendances — Raspberry Pi 3 (ARM)
+# ============================================================
+# Installation :
+#   pip3 install torch torchvision \
+#       --index-url https://download.pytorch.org/whl/cpu \
+#       --break-system-packages
+#   pip3 install -r requirements_pi.txt --break-system-packages
+# ============================================================
+
+# Détection d'objets
+ultralytics>=8.4.0
+
+# Vision par ordinateur
+opencv-python>=4.8.0
+
+# Traitement d'images et calcul
+numpy>=1.24.0
+Pillow>=9.0.0
+
+# Inférence optimisée ARM
+onnxruntime>=1.16.0
+ncnn>=1.0.20240410
+
+# NOTE : torch et torchvision doivent être installés séparément
+# avec l'index PyTorch CPU (voir commande ci-dessus).
+# Ne PAS les ajouter ici pour éviter le téléchargement
+# des paquets NVIDIA/CUDA inutiles (~2 Go).

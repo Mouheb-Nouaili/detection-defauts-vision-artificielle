@@ -1,0 +1,78 @@
+"""
+============================================================
+ Export du modèle YOLO vers les formats embarqués
+============================================================
+
+Convertit un modèle YOLO PyTorch (.pt) vers un format optimisé
+pour l'inférence sur plateforme contrainte.
+
+Formats disponibles :
+
+    ONNX  — format universel multi-plateformes  (~×2 plus rapide)
+    NCNN  — optimisé pour processeurs ARM       (~×4 plus rapide)
+
+Le format NCNN est recommandé pour le Raspberry Pi.
+
+Utilisation :
+    python3 export_models.py --model best.pt --format ncnn --imgsz 320
+============================================================
+"""
+
+import argparse
+import os
+
+from ultralytics import YOLO
+
+
+def exporter(model_path, format_cible, imgsz):
+    """Exporte un modèle YOLO vers le format demandé."""
+
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(f"Modèle introuvable : {model_path}")
+
+    print(f"📂 Modèle source  : {model_path}")
+    print(f"🎯 Format cible   : {format_cible}")
+    print(f"📐 Taille d'image : {imgsz}×{imgsz}")
+    print()
+
+    model = YOLO(model_path)
+
+    if format_cible == "ncnn":
+        sortie = model.export(format="ncnn", imgsz=imgsz)
+    elif format_cible == "onnx":
+        sortie = model.export(format="onnx", imgsz=imgsz, simplify=True, dynamic=False)
+    else:
+        raise ValueError(f"Format non supporté : {format_cible}")
+
+    print(f"\n✅ Export terminé : {sortie}")
+    return sortie
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Export d'un modèle YOLO vers ONNX ou NCNN"
+    )
+    parser.add_argument(
+        "--model",
+        default="best_yolo11_4classes.pt",
+        help="Chemin du modèle PyTorch source (.pt)",
+    )
+    parser.add_argument(
+        "--format",
+        default="ncnn",
+        choices=["ncnn", "onnx"],
+        help="Format de sortie (défaut : ncnn)",
+    )
+    parser.add_argument(
+        "--imgsz",
+        type=int,
+        default=320,
+        help="Taille d'inférence en pixels (défaut : 320)",
+    )
+
+    args = parser.parse_args()
+    exporter(args.model, args.format, args.imgsz)
+
+
+if __name__ == "__main__":
+    main()
